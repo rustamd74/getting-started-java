@@ -53,6 +53,8 @@ def read_junit(directory: Path) -> tuple[dict[str, int] | None, str | None]:
 def determine_status(env: dict[str, str], counts: dict[str, int] | None,
                      results_error: str | None) -> str:
     """Classify the CI result from job and step outcomes."""
+    if env.get("CI_SYSTEM") == "Jenkins" and env.get("CI_BUILD_RESULT"):
+        return jenkins_status(env)
     if "cancelled" in (env.get("UI_JOB_RESULT"), env.get("DEPLOY_JOB_RESULT")):
         return "отменён"
     if env.get("COMPILE_OUTCOME") == "failure":
@@ -82,6 +84,32 @@ def determine_status(env: dict[str, str], counts: dict[str, int] | None,
     return "инфраструктурная ошибка до запуска тестов"
 
 
+def jenkins_status(env: dict[str, str]) -> str:
+    if env["CI_BUILD_RESULT"] == "ABORTED":
+        return "отменён или остановлен по таймауту"
+
+    reasons = []
+    if env.get("COMPILE_OUTCOME") == "failure":
+        reasons.append("ошибка компиляции")
+    if env.get("JENKINS_TEST_CAUSE") == "webdriver":
+        reasons.append("инфраструктурная ошибка WebDriver")
+    if env.get("RESULTS_OUTCOME") == "failure" and not reasons:
+        reasons.append("ошибка Quality Gate")
+    if env.get("REPORT_OUTCOME") == "failure":
+        reasons.append("ошибка генерации отчёта Allure")
+    if env.get("JUNIT_OUTCOME") == "failure" or env.get("ARCHIVE_OUTCOME") == "failure":
+        reasons.append("ошибка публикации результатов или артефактов")
+    if env.get("JENKINS_TEST_CAUSE") == "assertion":
+        reasons.append("падение тестовой проверки")
+    if reasons:
+        return ", ".join(reasons)
+    if env["CI_BUILD_RESULT"] == "SUCCESS":
+        return "успешно"
+    if env.get("TESTS_OUTCOME") == "skipped":
+        return "ошибка до запуска тестов"
+    return "ошибка Jenkins Pipeline"
+
+
 def build_message(metadata: dict[str, str], counts: dict[str, int] | None,
                   results_error: str | None) -> str:
     lines = [
@@ -91,6 +119,8 @@ def build_message(metadata: dict[str, str], counts: dict[str, int] | None,
         f"Коммит: {metadata['sha'][:7] or 'неизвестен'}",
         f"Статус запуска: {metadata['status']}",
     ]
+    if metadata.get("build_result"):
+        lines.append(f"Статус сборки: {metadata['build_result']}")
     if metadata.get("compile_status") == "failure":
         lines.extend(["Компиляция тестов завершилась ошибкой.", "Тесты не запускались."])
     elif metadata.get("tests_not_run") == "true":
@@ -208,6 +238,7 @@ def main(argv: list[str] | None = None) -> int:
         "project": args.project, "ci": args.ci, "branch": args.branch,
         "sha": args.sha, "run_url": args.run_url,
         "status": determine_status(env, counts, results_error),
+        "build_result": env.get("CI_BUILD_RESULT", ""),
         "compile_status": env.get("COMPILE_OUTCOME", ""),
         "tests_not_run": str(env.get("TESTS_OUTCOME") == "skipped").lower(),
         "statistics_warning": str(env.get("JUNIT_DOWNLOAD_OUTCOME") == "failure").lower(),

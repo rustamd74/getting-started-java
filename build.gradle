@@ -62,6 +62,9 @@ test {
             systemProperty property, value
         }
     }
+    if (System.getProperty('jenkins.chromium.noSandbox') == 'true') {
+        systemProperty 'chromeoptions.args', '--no-sandbox'
+    }
 }
 
 interface FileSystemServices {

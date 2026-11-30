@@ -11,6 +11,35 @@ import telegram_notify as notify
 import telegram_card as card
 
 
+class JenkinsStatusTest(unittest.TestCase):
+    def test_text_reports_final_status_and_essential_causes(self):
+        cases = (
+            ("FAILURE", {"JENKINS_TEST_CAUSE": "assertion", "RESULTS_OUTCOME": "failure"},
+             ("ошибка Quality Gate", "падение тестовой проверки")),
+            ("FAILURE", {"JENKINS_TEST_CAUSE": "assertion", "REPORT_OUTCOME": "failure"},
+             ("ошибка генерации отчёта Allure", "падение тестовой проверки")),
+            ("FAILURE", {"JUNIT_OUTCOME": "failure"}, ("ошибка публикации",)),
+            ("FAILURE", {"ARCHIVE_OUTCOME": "failure"}, ("ошибка публикации",)),
+            ("FAILURE", {"JENKINS_TEST_CAUSE": "webdriver", "RESULTS_OUTCOME": "failure"},
+             ("инфраструктурная ошибка WebDriver",)),
+            ("ABORTED", {"ARCHIVE_OUTCOME": "failure"}, ("отменён или остановлен по таймауту",)),
+        )
+        for status, outcomes, reasons in cases:
+            with self.subTest(status=status, outcomes=outcomes):
+                env = {"CI_SYSTEM": "Jenkins", "CI_BUILD_RESULT": status, "TESTS_OUTCOME": "failure",
+                       "TELEGRAM_BOT_TOKEN": "mock-token", "TELEGRAM_CHAT_ID": "mock-chat", **outcomes}
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                    notify, "build_card", None
+                ), mock.patch.object(notify, "send_message", return_value=(True, "sent")) as send:
+                    self.assertEqual(notify.main([]), 0)
+                    message = send.call_args.args[2]
+                    self.assertIn(f"Статус сборки: {status}", message)
+                    for reason in reasons:
+                        self.assertIn(reason, message)
+                    if status == "ABORTED":
+                        self.assertNotIn("ошибка публикации", message)
+
+
 class JUnitCliTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

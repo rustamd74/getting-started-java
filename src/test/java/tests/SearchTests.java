@@ -13,7 +13,7 @@ public class SearchTests extends TestBase {
         searchPage
                 .open()
                 .searchFor("qa.guru")
-                .shouldHaveResult("QA.GURU");
+                .shouldHaveResult("QA.GURU")
     }
 
     @Test

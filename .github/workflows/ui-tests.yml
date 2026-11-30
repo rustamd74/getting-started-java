@@ -87,11 +87,14 @@ jobs:
           driver=$("$CHROMEDRIVER_BIN" --version)
           echo "$chrome"
           echo "$driver"
-          if [[ "${chrome##* }" != "$CHROME_VERSION" ]]; then
+          version_pattern='[0-9]+(\.[0-9]+){3}'
+          chrome_pattern="^Google[[:blank:]]+Chrome([[:blank:]]+for[[:blank:]]+Testing)?[[:blank:]]+($version_pattern)[[:blank:]]*$"
+          driver_pattern="^ChromeDriver[[:blank:]]+($version_pattern)([[:blank:]]+\([^()[:cntrl:]]+\))?[[:blank:]]*$"
+          if [[ ! "$chrome" =~ $chrome_pattern ]] || [[ "${BASH_REMATCH[2]}" != "$CHROME_VERSION" ]]; then
             echo "::error::Ожидалась версия Chrome $CHROME_VERSION."
             exit 1
           fi
-          if [[ "$driver" != "ChromeDriver $CHROME_VERSION "* && "$driver" != "ChromeDriver $CHROME_VERSION" ]]; then
+          if [[ ! "$driver" =~ $driver_pattern ]] || [[ "${BASH_REMATCH[1]}" != "$CHROME_VERSION" ]]; then
             echo "::error::Ожидалась версия ChromeDriver $CHROME_VERSION."
             exit 1
           fi

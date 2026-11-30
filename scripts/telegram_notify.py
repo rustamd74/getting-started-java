@@ -7,11 +7,18 @@ import argparse
 import json
 import os
 import sys
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+try:
+    from telegram_card import CardError, build_card
+except ImportError:
+    CardError = RuntimeError
+    build_card = None
 
 
 def read_junit(directory: Path) -> tuple[dict[str, int] | None, str | None]:
@@ -93,11 +100,14 @@ def build_message(metadata: dict[str, str], counts: dict[str, int] | None,
     elif metadata.get("compile_status") != "failure" and metadata.get("tests_not_run") != "true" and results_error:
         lines.append(f"Статистика тестов недоступна: {results_error}.")
     elif metadata.get("compile_status") != "failure" and metadata.get("tests_not_run") != "true" and counts is not None:
-        lines.extend([
-            f"Тестов: {counts['tests']}", f"Успешно: {counts['passed']}",
-            f"Падения: {counts['failed']}", f"Ошибки: {counts['errors']}",
-            f"Пропущено: {counts['skipped']}",
-        ])
+        if counts["tests"] == 0:
+            lines.append("Выполнено 0 тестов.")
+        else:
+            lines.extend([
+                f"Тестов: {counts['tests']}", f"Успешно: {counts['passed']}",
+                f"Падения: {counts['failed']}", f"Ошибки: {counts['errors']}",
+                f"Пропущено: {counts['skipped']}",
+            ])
     lines.append(f"Запуск CI: {metadata['run_url']}")
     if metadata.get("pages_published") == "true" and metadata.get("pages_url"):
         lines.append(f"Отчёт Allure: {metadata['pages_url']}")
@@ -107,7 +117,9 @@ def build_message(metadata: dict[str, str], counts: dict[str, int] | None,
 def send_message(token: str, chat_id: str, message: str) -> tuple[bool, str]:
     """Send one message and return a diagnostic that cannot reveal secrets."""
     url = "https://api.telegram.org/bot" + urllib.parse.quote(token, safe="") + "/sendMessage"
-    payload = urllib.parse.urlencode({"chat_id": chat_id, "text": message}).encode()
+    payload = urllib.parse.urlencode({
+        "chat_id": chat_id, "text": message, "disable_web_page_preview": "true",
+    }).encode()
     request = urllib.request.Request(url, data=payload, method="POST")
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
@@ -121,6 +133,52 @@ def send_message(token: str, chat_id: str, message: str) -> tuple[bool, str]:
     except (ValueError, UnicodeError):
         return False, "Telegram API вернул некорректный ответ"
     return True, "Уведомление отправлено"
+
+
+def send_photo(token: str, chat_id: str, photo: bytes, caption: str,
+               keyboard: dict[str, list[list[dict[str, str]]]]) -> tuple[bool, str]:
+    """Send one PNG card with a caption and Telegram inline keyboard."""
+    boundary = "----TelegramCard-" + uuid.uuid4().hex
+    url = "https://api.telegram.org/bot" + urllib.parse.quote(token, safe="") + "/sendPhoto"
+    fields = {
+        "chat_id": chat_id,
+        "caption": caption,
+        "reply_markup": json.dumps(keyboard, ensure_ascii=False),
+    }
+    chunks = []
+    for name, value in fields.items():
+        chunks.extend([
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n".encode(),
+            value.encode("utf-8"), b"\r\n",
+        ])
+    chunks.extend([
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"ci-result.png\"\r\nContent-Type: image/png\r\n\r\n".encode(),
+        photo, f"\r\n--{boundary}--\r\n".encode(),
+    ])
+    request = urllib.request.Request(
+        url, data=b"".join(chunks), method="POST",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            body = json.loads(response.read().decode("utf-8"))
+            if response.status != 200 or not isinstance(body, dict) or body.get("ok") is not True:
+                return False, "Telegram API отклонил графическое уведомление"
+    except urllib.error.HTTPError:
+        return False, "Telegram API вернул HTTP-ошибку"
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False, "Не удалось отправить графическое уведомление в Telegram"
+    except (ValueError, UnicodeError):
+        return False, "Telegram API вернул некорректный ответ"
+    return True, "Графическое уведомление отправлено"
+
+
+def _keyboard(metadata: dict[str, str]) -> dict[str, list[list[dict[str, str]]]]:
+    buttons = []
+    if metadata.get("pages_published") == "true" and metadata.get("pages_url"):
+        buttons.append({"text": "Allure Report", "url": metadata["pages_url"]})
+    buttons.append({"text": "CI Run", "url": metadata["run_url"]})
+    return {"inline_keyboard": [buttons]}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -153,9 +211,29 @@ def main(argv: list[str] | None = None) -> int:
         "compile_status": env.get("COMPILE_OUTCOME", ""),
         "tests_not_run": str(env.get("TESTS_OUTCOME") == "skipped").lower(),
         "statistics_warning": str(env.get("JUNIT_DOWNLOAD_OUTCOME") == "failure").lower(),
+        "started_at": os.getenv("CI_STARTED_AT", ""),
+        "test_duration": os.getenv("CI_TEST_DURATION", ""),
         "pages_published": args.pages_published, "pages_url": args.pages_url,
     }
-    sent, diagnostic = send_message(token, chat_id, build_message(metadata, counts, results_error))
+    message = build_message(metadata, counts, results_error)
+    if build_card is None:
+        print("::warning::PNG-карточка недоступна; отправляется текстовое уведомление.")
+        sent, diagnostic = send_message(token, chat_id, message)
+    else:
+        try:
+            photo = build_card(metadata, counts, results_error, {
+                "compile": env.get("COMPILE_OUTCOME", ""),
+                "tests": env.get("TESTS_OUTCOME", ""),
+                "quality": env.get("RESULTS_OUTCOME", ""),
+                "report": env.get("REPORT_OUTCOME", ""),
+                "deploy": env.get("DEPLOY_JOB_RESULT", ""),
+            })
+        except (CardError, OSError, ValueError):
+            print("::warning::Не удалось сформировать PNG-карточку; отправляется текстовое уведомление.")
+            sent, diagnostic = send_message(token, chat_id, message)
+        else:
+            caption = f"{metadata['status']} · {args.project} · {args.branch} · {args.sha[:7]}"
+            sent, diagnostic = send_photo(token, chat_id, photo, caption, _keyboard(metadata))
     if not sent:
         print(f"::warning::{diagnostic}")
         return 0

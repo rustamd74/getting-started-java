@@ -1,14 +1,14 @@
 import io
-import json
 import os
 import tempfile
 import unittest
 import urllib.error
-from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
+from PIL import Image, ImageChops
 
 import telegram_notify as notify
+import telegram_card as card
 
 
 class JUnitCliTests(unittest.TestCase):
@@ -31,7 +31,7 @@ class JUnitCliTests(unittest.TestCase):
         }
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
             notify, "send_message", return_value=(True, "sent")
-        ) as send:
+        ) as send, mock.patch.object(notify, "build_card", side_effect=card.CardError("font unavailable")):
             self.assertEqual(notify.main(["--junit-dir", str(self.root)]), 0)
         message = send.call_args.args[2]
         self.assertIn("Тестов: 2", message)
@@ -43,7 +43,7 @@ class JUnitCliTests(unittest.TestCase):
                "UI_JOB_RESULT": "failure", "TESTS_OUTCOME": "failure"}
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
             notify, "send_message", return_value=(True, "sent")
-        ) as send:
+        ) as send, mock.patch.object(notify, "build_card", side_effect=card.CardError("font unavailable")):
             self.assertEqual(notify.main(["--junit-dir", str(missing)]), 0)
         message = send.call_args.args[2]
         self.assertIn("Каталог JUnit XML отсутствует", message)
@@ -176,23 +176,107 @@ class TelegramTests(unittest.TestCase):
         ok, diagnostic = notify.send_message("mock-token", "mock-chat", "hi")
         self.assertFalse(ok)
         self.assertNotIn("secret", diagnostic)
+        self.assertIn(b"disable_web_page_preview=true", urlopen.call_args.args[0].data)
+
+    @mock.patch("telegram_notify.urllib.request.urlopen")
+    def test_send_photo_uses_inline_keyboard(self, urlopen):
+        response = mock.MagicMock(status=200)
+        response.read.return_value = b'{"ok":true}'
+        response.__enter__.return_value = response
+        urlopen.return_value = response
+        keyboard = notify._keyboard({"pages_published": "true", "pages_url": "https://allure.example/run/2",
+                                     "run_url": "https://ci.example/run/2"})
+        ok, _ = notify.send_photo("mock-token", "mock-chat", b"png", "caption", keyboard)
+        self.assertTrue(ok)
+        request = urlopen.call_args.args[0]
+        body = request.data.decode("utf-8")
+        self.assertIn('"text": "Allure Report"', body)
+        self.assertIn('"text": "CI Run"', body)
+        self.assertIn("https://allure.example/run/2", body)
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 10)
+
+    @mock.patch("telegram_notify.urllib.request.urlopen", side_effect=urllib.error.HTTPError(
+        "private-url", 403, "secret-response", {}, io.BytesIO(b"secret-response")))
+    def test_send_photo_http_error_is_safe(self, _urlopen):
+        ok, diagnostic = notify.send_photo("secret-token", "mock-chat", b"png", "caption", {})
+        self.assertFalse(ok)
+        self.assertNotIn("secret-token", diagnostic)
+        self.assertNotIn("secret-response", diagnostic)
+
+    @mock.patch("telegram_notify.urllib.request.urlopen")
+    def test_send_photo_http_200_ok_false_is_safe(self, urlopen):
+        response = mock.MagicMock(status=200)
+        response.read.return_value = b'{"ok":false,"description":"secret-response"}'
+        response.__enter__.return_value = response
+        urlopen.return_value = response
+        ok, diagnostic = notify.send_photo("secret-token", "mock-chat", b"png", "caption", {})
+        self.assertFalse(ok)
+        self.assertNotIn("secret-token", diagnostic)
+        self.assertNotIn("secret-response", diagnostic)
+
+    @mock.patch("telegram_notify.urllib.request.urlopen", side_effect=TimeoutError("secret-token"))
+    def test_send_photo_timeout_is_safe(self, _urlopen):
+        ok, diagnostic = notify.send_photo("secret-token", "mock-chat", b"png", "caption", {})
+        self.assertFalse(ok)
+        self.assertNotIn("secret-token", diagnostic)
+
+    def test_keyboard_omits_unpublished_allure_url(self):
+        keyboard = notify._keyboard({"pages_published": "false", "pages_url": "https://old.example/report",
+                                    "run_url": "https://ci.example/run/3"})
+        buttons = keyboard["inline_keyboard"][0]
+        self.assertEqual(len(buttons), 1)
+        self.assertEqual(buttons[0]["text"], "CI Run")
+        self.assertNotIn("https://old.example/report", str(keyboard))
 
     @mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "mock-token", "TELEGRAM_CHAT_ID": "mock-chat",
                                   "UI_JOB_RESULT": "failure", "TESTS_OUTCOME": "failure"}, clear=True)
     @mock.patch("telegram_notify.send_message", return_value=(False, "safe warning"))
+    @mock.patch("telegram_notify.build_card", side_effect=card.CardError("no font"))
     @mock.patch("builtins.print")
-    def test_api_error_preserves_original_ci_failure(self, printed, _send):
+    def test_api_error_preserves_original_ci_failure(self, printed, _build, _send):
         self.assertEqual(notify.main(["--junit-dir", "missing-junit"]), 0)
         self.assertIn("safe warning", printed.call_args.args[0])
         self.assertEqual(notify.determine_status(dict(os.environ), None, "missing"),
                          "ошибка выполнения тестов без результатов")
 
+    @mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "mock-token", "TELEGRAM_CHAT_ID": "mock-chat"}, clear=True)
+    @mock.patch("telegram_notify.send_photo")
+    @mock.patch("telegram_notify.send_message", return_value=(True, "sent"))
+    @mock.patch("telegram_notify.build_card", side_effect=card.CardError("no Cyrillic font"))
+    @mock.patch("builtins.print")
+    def test_card_failure_sends_one_text_fallback(self, _printed, _build, send_message, send_photo):
+        self.assertEqual(notify.main(["--run-url", "https://ci.example/run"]), 0)
+        send_message.assert_called_once()
+        send_photo.assert_not_called()
+
+    @mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "mock-token", "TELEGRAM_CHAT_ID": "mock-chat"}, clear=True)
+    @mock.patch("telegram_notify.send_message")
+    @mock.patch("telegram_notify.send_photo", return_value=(False, "safe warning"))
+    @mock.patch("telegram_notify.build_card", return_value=b"png")
+    @mock.patch("builtins.print")
+    def test_photo_error_does_not_trigger_second_send(self, _printed, _build, send_photo, send_message):
+        self.assertEqual(notify.main(["--run-url", "https://ci.example/run"]), 0)
+        send_photo.assert_called_once()
+        send_message.assert_not_called()
+
+    @mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "mock-token", "TELEGRAM_CHAT_ID": "mock-chat"}, clear=True)
+    @mock.patch("telegram_notify.send_photo")
+    @mock.patch("telegram_notify.send_message", return_value=(True, "sent"))
+    @mock.patch("telegram_notify.build_card", None)
+    @mock.patch("builtins.print")
+    def test_missing_pillow_uses_one_text_fallback(self, printed, send_message, send_photo):
+        self.assertEqual(notify.main(["--run-url", "https://ci.example/run"]), 0)
+        send_message.assert_called_once()
+        send_photo.assert_not_called()
+        self.assertTrue(any("warning" in str(call).lower() for call in printed.call_args_list))
+
     @mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "mock-token", "TELEGRAM_CHAT_ID": "mock-chat",
                                   "UI_JOB_RESULT": "success", "DEPLOY_JOB_RESULT": "failure",
                                   "JUNIT_DOWNLOAD_OUTCOME": "failure"}, clear=True)
     @mock.patch("telegram_notify.send_message", return_value=(True, "sent"))
+    @mock.patch("telegram_notify.build_card", side_effect=card.CardError("no font"))
     @mock.patch("builtins.print")
-    def test_download_error_is_warning_and_does_not_replace_ci_status(self, printed, send):
+    def test_download_error_is_warning_and_does_not_replace_ci_status(self, printed, _build, send):
         self.assertEqual(notify.main(["--junit-dir", "missing-junit"]), 0)
         message = send.call_args.args[2]
         self.assertIn("Статус запуска: ошибка публикации", message)
@@ -212,6 +296,80 @@ class TelegramTests(unittest.TestCase):
                 diagnostic = printed.call_args.args[0]
                 self.assertNotIn("mock-token", diagnostic)
                 self.assertNotIn("mock-chat", diagnostic)
+
+
+class TelegramCardTests(unittest.TestCase):
+    def metadata(self, status="успешно", **values):
+        result = {"status": status, "project": "getting-started-java", "ci": "GitHub Actions",
+                  "branch": "master", "sha": "123456789abcdef", "started_at": "2026-11-30T10:00:00Z",
+                  "run_url": "https://ci.example/run/1", "pages_published": "false", "pages_url": ""}
+        result.update(values)
+        return result
+
+    def test_success_card_is_valid_png(self):
+        data = card.build_card(self.metadata(), {"tests": 3, "passed": 3, "failed": 0, "errors": 0, "skipped": 0}, None,
+                               {"compile": "success", "tests": "success", "quality": "success", "report": "success", "deploy": "success"})
+        image = Image.open(io.BytesIO(data))
+        self.assertEqual(image.format, "PNG")
+        self.assertEqual(image.width, 1080)
+        self.assertGreater(image.height, 900)
+
+    def test_failure_and_compilation_cards_have_expected_header_colors(self):
+        for status, expected in (("падение тестовой проверки", "#A92735"),
+                                 ("ошибка компиляции", "#A85608")):
+            with self.subTest(status=status):
+                data = card.build_card(self.metadata(status), None if status == "ошибка компиляции" else
+                                       {"tests": 3, "passed": 2, "failed": 1, "errors": 0, "skipped": 0},
+                                       None, {"compile": "success", "tests": "failure", "quality": "failure",
+                                              "report": "skipped", "deploy": "skipped"})
+                image = Image.open(io.BytesIO(data))
+                self.assertEqual(image.getpixel((0, 0)), tuple(int(expected[i:i + 2], 16) for i in (1, 3, 5)))
+
+    def test_pipeline_colors_follow_outcomes(self):
+        self.assertEqual(card._pipeline_color("success"), card.COLORS["passed"])
+        self.assertEqual(card._pipeline_color("failure"), card.COLORS["failed"])
+        self.assertEqual(card._pipeline_color("skipped"), card.COLORS["skipped"])
+        self.assertEqual(card._pipeline_color("cancelled"), card.COLORS["broken"])
+        self.assertEqual(card._pipeline_color("unknown-value"), card.NEUTRAL)
+
+    def test_zero_tests_do_not_render_a_full_success_donut(self):
+        counts = {"tests": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0}
+        with mock.patch.object(card, "_draw_donut", side_effect=AssertionError("donut must be omitted")) as donut:
+            data = card.build_card(self.metadata(), counts, None, {})
+        donut.assert_not_called()
+        image = Image.open(io.BytesIO(data))
+        self.assertEqual(image.format, "PNG")
+
+    def test_card_distinguishes_zero_tests_missing_results_and_skipped_tests(self):
+        rendered_text = []
+        original_text = card.ImageDraw.ImageDraw.text
+
+        def capture_text(draw, xy, text, *args, **kwargs):
+            rendered_text.append(str(text))
+            return original_text(draw, xy, text, *args, **kwargs)
+
+        with mock.patch.object(card.ImageDraw.ImageDraw, "text", new=capture_text):
+            card.build_card(self.metadata(), {"tests": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0}, None, {})
+            self.assertIn("Выполнено 0 тестов", rendered_text)
+            rendered_text.clear()
+            card.build_card(self.metadata(), None, "JUnit XML отсутствует", {})
+            self.assertIn("Статистика тестов недоступна", rendered_text)
+            rendered_text.clear()
+            card.build_card(self.metadata(tests_not_run="true"), None, None, {})
+            self.assertIn("Тесты не запускались", rendered_text)
+
+    def test_duration_is_rendered_only_when_present(self):
+        counts = {"tests": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0}
+        without_duration = Image.open(io.BytesIO(card.build_card(self.metadata(), counts, None, {})))
+        with_duration = Image.open(io.BytesIO(card.build_card(
+            self.metadata(test_duration="12 сек"), counts, None, {})))
+        difference = ImageChops.difference(without_duration, with_duration)
+        self.assertIsNotNone(difference.crop((540, 250, 1024, 305)).getbbox())
+
+    def test_missing_cyrillic_font_requests_text_fallback(self):
+        with mock.patch.object(card, "_font_paths", return_value=([], [])):
+            with self.assertRaises(card.CardError):
+                card.build_card(self.metadata(), None, "JUnit отсутствует", {})
 
 
 if __name__ == "__main__":

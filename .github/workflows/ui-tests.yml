@@ -33,6 +33,7 @@ jobs:
         shell: bash
     env:
       CHROME_VERSION: '158.0.8127.88'
+      CHROME_BIN: /usr/local/lib/chrome-ci-158.0.8127.88/chrome
 
     steps:
       - name: Проверить параметры запуска
@@ -73,9 +74,80 @@ jobs:
           chrome-version: ${{ env.CHROME_VERSION }}
           install-chromedriver: true
 
+      - name: Подготовить защищённый Chrome и профиль AppArmor
+        env:
+          SOURCE_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          set -E
+          trap 'rc=$?; echo "::error::Строка $LINENO, код $rc: $BASH_COMMAND"; exit "$rc"' ERR
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+          snapshot() {
+            cat /sys/module/apparmor/parameters/enabled
+            sysctl kernel.apparmor_restrict_unprivileged_userns \
+              kernel.unprivileged_userns_clone user.max_user_namespaces
+          }
+
+          before="$(snapshot)"
+          printf 'Глобальные ограничения до загрузки профиля:\n%s\n' "$before"
+          grep -Fxq Y <<< "$before" || fail 'AppArmor должен быть включён'
+          grep -Fxq 'kernel.apparmor_restrict_unprivileged_userns = 1' <<< "$before" \
+            || fail 'Глобальное ограничение user namespaces должно быть равно 1'
+          [[ "$(id -u)" != 0 ]] || fail 'Chrome должен запускаться от непривилегированного runner'
+
+          target="$(dirname "$CHROME_BIN")"
+          source="$(dirname "$SOURCE_CHROME")"
+          source_real="$(realpath -e "$SOURCE_CHROME")"
+          cache_real="$(realpath -e "$RUNNER_TOOL_CACHE")"
+          [[ "$source_real" == "$SOURCE_CHROME" && -f "$SOURCE_CHROME" && -x "$SOURCE_CHROME" ]] \
+            || fail "Исходный Chrome должен быть исполняемым файлом без ссылок: $SOURCE_CHROME -> $source_real"
+          [[ "$source" == "$cache_real/setup-chrome/chrome/$CHROME_VERSION/x64" ]] \
+            || fail "Неожиданный каталог сборки Chrome: $source"
+          links="$(find "$source" -type l -print)"
+          [[ -z "$links" ]] || fail "Исходная сборка содержит символические ссылки: $links"
+          [[ ! -e "$target" && ! -L "$target" ]] || fail "Целевой путь уже существует: $target"
+          for parent in / /usr /usr/local /usr/local/lib; do
+            [[ -d "$parent" && ! -L "$parent" ]] || fail "Родитель должен быть каталогом без ссылки: $parent"
+            [[ "$(stat -c %u "$parent")" == 0 ]] || fail "Родитель должен принадлежать root: $parent"
+            [[ ! -w "$parent" ]] || fail "Runner может писать в системный каталог: $parent"
+          done
+          sudo -n install -d -o root -g root -m 0755 "$target"
+          sudo -n cp -a --no-preserve=ownership -- "$source/." "$target/"
+          sudo -n chown -R root:root "$target"
+          sudo -n chmod -R go-w,a-s "$target"
+          namei -l "$CHROME_BIN"
+          installed_real="$(realpath -e "$CHROME_BIN")"
+          [[ "$installed_real" == "$CHROME_BIN" ]] || fail "Путь защищённой копии содержит ссылку: $installed_real"
+          issues="$(find "$target" \( ! -user root -o ! -group root -o -writable \
+            -o -perm /6022 -o -type l -o \( ! -type f ! -type d \) \) -print)"
+          [[ -z "$issues" ]] || fail "Недопустимые владельцы, права или типы файлов: $issues"
+          cmp "$SOURCE_CHROME" "$CHROME_BIN" || fail 'Бинарник защищённой копии отличается от исходного'
+          sha256sum "$SOURCE_CHROME" "$CHROME_BIN"
+
+          profile=codex-cft-158-0-8127-88
+          profile_path="/etc/apparmor.d/$profile"
+          [[ ! -e "$profile_path" && ! -L "$profile_path" ]] || fail "Файл профиля уже существует: $profile_path"
+          profile_source="$(mktemp "$RUNNER_TEMP/chrome-apparmor.XXXXXX")"
+          cat > "$profile_source" <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile $profile $CHROME_BIN flags=(unconfined) {
+            userns,
+          }
+          EOF
+          sudo -n install -o root -g root -m 0644 "$profile_source" "$profile_path"
+          timeout -k 2s 15s sudo -n apparmor_parser -a "$profile_path"
+          sudo -n grep -Fx "$profile (unconfined)" /sys/kernel/security/apparmor/profiles \
+            || fail "Загруженный профиль не найден: $profile"
+          after="$(snapshot)"
+          printf 'Глобальные ограничения после загрузки профиля:\n%s\n' "$after"
+          [[ "$before" == "$after" ]] || fail 'Глобальные параметры безопасности изменились'
+
       - name: Проверить версии инструментов
         env:
-          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
           CHROMEDRIVER_BIN: ${{ steps.chrome.outputs.chromedriver-path }}
         run: |
           java -version
@@ -112,7 +184,6 @@ jobs:
           BASE_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.baseUrl || 'https://github.com' }}
           BROWSER_SIZE: ${{ github.event_name == 'workflow_dispatch' && inputs.browserSize || '1920x1080' }}
           HEADLESS: ${{ github.event_name != 'workflow_dispatch' || inputs.headless }}
-          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
           CHROMEDRIVER_BIN: ${{ steps.chrome.outputs.chromedriver-path }}
         run: |
           args=(./gradlew test --rerun --console=plain

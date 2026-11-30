@@ -1,5 +1,6 @@
 package tests;
 
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import pages.SearchPage;
 
@@ -7,6 +8,7 @@ public class SearchTests extends TestBase {
     private final SearchPage searchPage = new SearchPage();
 
     @Test
+    @DisplayName("Успешный поиск на GitHub")
     void successfulSearchTest() {
         searchPage
                 .open()
@@ -15,6 +17,7 @@ public class SearchTests extends TestBase {
     }
 
     @Test
+    @DisplayName("Поиск и открытие конкретного репозитория")
     void repositorySearchTest() {
         searchPage
                 .open()
@@ -25,6 +28,7 @@ public class SearchTests extends TestBase {
     }
 
     @Test
+    @DisplayName("Проверка пустой выдачи поиска")
     void emptySearchResultsTest() {
         searchPage
                 .open()

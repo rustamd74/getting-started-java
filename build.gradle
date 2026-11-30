@@ -1,3 +1,5 @@
+import javax.inject.Inject
+
 plugins {
     id 'java-library'
 }
@@ -12,22 +14,60 @@ repositories {
     mavenCentral()
 }
 
+configurations {
+    aspectjWeaver {
+        canBeConsumed = false
+        transitive = false
+    }
+}
+
 dependencies {
+    testImplementation platform("io.qameta.allure:allure-bom:3.0.0")
     testImplementation(
             "com.codeborne:selenide:7.18.2",
-            "org.junit.jupiter:junit-jupiter:6.1.3")
+            "org.junit.jupiter:junit-jupiter:6.1.3",
+            "io.qameta.allure:allure-jupiter",
+            "io.qameta.allure:allure-selenide")
     testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+    aspectjWeaver "org.aspectj:aspectjweaver:1.9.25"
 }
 
 tasks.withType(JavaCompile) {
     options.encoding = 'UTF-8'
 }
 
+def allureResults = layout.buildDirectory.dir('allure-results')
+def fileSystemOperations = objects.newInstance(FileSystemServices).fileSystemOperations
+
 test {
     useJUnitPlatform()
+
+    outputs.dir allureResults
+    systemProperty 'allure.results.directory', allureResults.get().asFile.absolutePath
+    jvmArgumentProviders.add(new AspectjAgent(weaver: configurations.aspectjWeaver))
+
+    doFirst {
+        fileSystemOperations.delete {
+            delete allureResults
+        }
+    }
 
     systemProperty 'baseUrl', System.getProperty('baseUrl', 'https://github.com')
     systemProperty 'browser', System.getProperty('browser', 'chrome')
     systemProperty 'browserSize', System.getProperty('browserSize', '1920x1080')
     systemProperty 'headless', System.getProperty('headless', 'false')
+}
+
+interface FileSystemServices {
+    @Inject FileSystemOperations getFileSystemOperations()
+}
+
+class AspectjAgent implements CommandLineArgumentProvider {
+    @Classpath
+    FileCollection weaver
+
+    @Override
+    Iterable<String> asArguments() {
+        ["-javaagent:${weaver.singleFile.absolutePath}".toString()]
+    }
 }

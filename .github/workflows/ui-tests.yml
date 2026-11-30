@@ -24,6 +24,12 @@ permissions: {}
 
 jobs:
   ui-tests:
+    outputs:
+      compile_outcome: ${{ steps.compile.outcome }}
+      tests_outcome: ${{ steps.tests.outcome }}
+      results_outcome: ${{ steps.results.outcome }}
+      report_outcome: ${{ steps.report.outcome }}
+      junit_upload_outcome: ${{ steps.junit-upload.outcome }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -290,6 +296,7 @@ jobs:
           test -s build/allure-report/index.html
 
       - name: Сохранить JUnit XML
+        id: junit-upload
         if: ${{ !cancelled() && steps.results.outputs.junit == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -340,6 +347,8 @@ jobs:
 
   deploy-pages:
     needs: ui-tests
+    outputs:
+      page_url: ${{ steps.deploy.outputs.page_url }}
     if: >-
       ${{ needs.ui-tests.result == 'success'
           && github.repository == 'rustamd74/getting-started-java'
@@ -359,3 +368,63 @@ jobs:
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         id: deploy
+
+  telegram-notify:
+    needs: [ui-tests, deploy-pages]
+    if: >-
+      ${{ always()
+          && github.repository == 'rustamd74/getting-started-java'
+          && github.ref == 'refs/heads/master'
+          && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Скачать JUnit XML
+        if: ${{ needs.ui-tests.outputs.junit_upload_outcome == 'success' }}
+        id: junit-download
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v6.0.0
+        with:
+          name: junit-xml
+          path: junit-results
+        continue-on-error: true
+
+      - name: Предупредить об ошибке загрузки JUnit XML
+        if: ${{ steps.junit-download.outcome == 'failure' }}
+        run: echo "::warning::Не удалось скачать JUnit XML; статистика тестов будет пропущена."
+
+      - name: Уведомить Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          CI_PROJECT: getting-started-java
+          CI_SYSTEM: GitHub Actions
+          CI_BRANCH: ${{ github.ref_name }}
+          CI_SHA: ${{ github.sha }}
+          CI_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UI_JOB_RESULT: ${{ needs.ui-tests.result }}
+          DEPLOY_JOB_RESULT: ${{ needs.deploy-pages.result }}
+          COMPILE_OUTCOME: ${{ needs.ui-tests.outputs.compile_outcome }}
+          TESTS_OUTCOME: ${{ needs.ui-tests.outputs.tests_outcome }}
+          RESULTS_OUTCOME: ${{ needs.ui-tests.outputs.results_outcome }}
+          REPORT_OUTCOME: ${{ needs.ui-tests.outputs.report_outcome }}
+          JUNIT_UPLOAD_OUTCOME: ${{ needs.ui-tests.outputs.junit_upload_outcome }}
+          JUNIT_DOWNLOAD_OUTCOME: ${{ steps.junit-download.outcome }}
+          CI_PAGES_PUBLISHED: ${{ needs.deploy-pages.result == 'success' && needs.ui-tests.outputs.report_outcome == 'success' }}
+          CI_PAGES_URL: ${{ needs.deploy-pages.result == 'success' && needs.deploy-pages.outputs.page_url || '' }}
+        run: >-
+          python3 scripts/telegram_notify.py
+          --junit-dir junit-results
+          --project "$CI_PROJECT"
+          --ci "$CI_SYSTEM"
+          --branch "$CI_BRANCH"
+          --sha "$CI_SHA"
+          --run-url "$CI_RUN_URL"
+          --pages-published "$CI_PAGES_PUBLISHED"
+          --pages-url "$CI_PAGES_URL"

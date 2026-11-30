@@ -1,0 +1,8 @@
+* text=auto
+gradlew text eol=lf
+gradlew.bat text eol=crlf
+*.java text eol=lf
+*.gradle text eol=lf
+*.properties text eol=lf
+*.md text eol=lf
+*.jar binary

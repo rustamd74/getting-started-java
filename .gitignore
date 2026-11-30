@@ -1,2 +1,6 @@
+# .gitignore for the project
+.idea/
+*.iml
 .gradle/
 build/
+out/

@@ -81,15 +81,24 @@ exit "${codes[0]}"
     post {
         always {
             script {
+                boolean resultsProcessed = false
                 if (env.UI_TESTS_STARTED == 'true') {
                     boolean interrupted = currentBuild.currentResult == 'ABORTED' || !env.GRADLE_TEST_EXIT
                     catchError(buildResult: 'FAILURE', catchInterruptions: true) {
-                        processResults(interrupted)
+                        timeout(time: 2, unit: 'MINUTES') {
+                            processResults(interrupted)
+                        }
+                        resultsProcessed = true
                     }
                 }
                 if (env.CLEAN_WORKSPACE == 'true') {
                     catchError(buildResult: 'FAILURE', catchInterruptions: true) {
-                        archiveResults()
+                        archiveRawResults()
+                    }
+                }
+                if (resultsProcessed && env.ARCHIVE_OUTCOME == 'success') {
+                    catchError(buildResult: 'FAILURE', catchInterruptions: true) {
+                        generateAndArchiveReport()
                     }
                 }
             }
@@ -132,6 +141,10 @@ void processResults(boolean interrupted) {
     int gate = sh(returnStatus: true, script: interrupted
         ? 'python3 scripts/check_ui_results.py --jenkins-recover'
         : 'python3 scripts/check_ui_results.py --jenkins-exit "$GRADLE_TEST_EXIT"')
+    if (interrupted && gate != 0) {
+        env.RESULTS_OUTCOME = 'failure'
+        error('Не удалось обработать доступные результаты прерванного запуска.')
+    }
     if (!interrupted) {
         env.RESULTS_OUTCOME = gate in [0, 10] ? 'success' : 'failure'
         if (fileExists('build/ci/test-cause')) {
@@ -148,32 +161,43 @@ void processResults(boolean interrupted) {
     if (fileExists('build/ci/junit-files')) {
         env.JUNIT_OUTCOME = 'failure'
         catchError(buildResult: 'FAILURE', catchInterruptions: false) {
-            junit testResults: readFile('build/ci/junit-files').trim()
+            junit testResults: readFile('build/ci/junit-files').trim(), skipMarkingBuildUnstable: true
             env.JUNIT_OUTCOME = 'success'
         }
     }
+}
 
+void generateAndArchiveReport() {
     def reportInput = fileExists('build/ci/results')
         ? readFile('build/ci/results').readLines().find { it.startsWith('report_input=') }
         : null
-    if (reportInput) {
-        env.REPORT_OUTCOME = 'failure'
-        catchError(buildResult: 'FAILURE', catchInterruptions: false) {
-            withEnv(["ALLURE_REPORT_INPUT=${reportInput.substring('report_input='.length())}"]) {
-                sh '''
+    if (!reportInput) {
+        if (env.RESULTS_OUTCOME == 'success') {
+            env.REPORT_OUTCOME = 'failure'
+            error('Quality Gate завершён, но входные данные Allure Report отсутствуют.')
+        }
+        echo 'Allure Report пропущен: нет пригодных результатов.'
+        return
+    }
+
+    env.REPORT_OUTCOME = 'failure'
+    timeout(time: 5, unit: 'MINUTES') {
+        withEnv(["ALLURE_REPORT_INPUT=${reportInput.substring('report_input='.length())}"]) {
+            sh '''
 set -e
 npx --yes allure@3.21.0 generate --clean --output build/allure-report "$ALLURE_REPORT_INPUT"
 test -s build/allure-report/index.html
 '''
-            }
-            env.REPORT_OUTCOME = 'success'
         }
-    } else if (!interrupted) {
-        echo 'Allure Report пропущен: нет пригодных результатов.'
     }
+    env.REPORT_OUTCOME = 'success'
+
+    env.ARCHIVE_OUTCOME = 'failure'
+    archiveArtifacts artifacts: 'build/allure-report/**', allowEmptyArchive: false, onlyIfSuccessful: false
+    env.ARCHIVE_OUTCOME = 'success'
 }
 
-void archiveResults() {
+void archiveRawResults() {
     env.ARCHIVE_OUTCOME = 'failure'
     def required = []
     if (env.COMPILE_OUTCOME) {
@@ -187,24 +211,21 @@ void archiveResults() {
     } else if (env.RESULTS_OUTCOME == 'success') {
         required.add('build/ci/junit-files')
     }
-    if (env.RESULTS_OUTCOME == 'success' || env.REPORT_OUTCOME == 'success') {
-        required.add('build/allure-report/index.html')
-    }
-    boolean missingAllure = env.RESULTS_OUTCOME == 'success' &&
-        sh(returnStatus: true, script: 'set -- build/allure-results/*-result.json; test "$#" -eq 3 && test -f "$1"') != 0
+    archiveArtifacts artifacts: 'build/ci/*.log,build/test-results/test/TEST-*.xml,build/allure-results/**,build/reports/tests/**',
+                     allowEmptyArchive: required.isEmpty(),
+                     onlyIfSuccessful: false
+
     def missing = []
     for (def path : required) {
         if (!fileExists(path)) {
             missing.add(path)
         }
     }
-    archiveArtifacts artifacts: 'build/ci/*.log,build/test-results/test/TEST-*.xml,build/allure-results/**,build/allure-report/**,build/reports/tests/**',
-                     allowEmptyArchive: required.isEmpty(),
-                     onlyIfSuccessful: false
-    if (missing || missingAllure) {
-        if (missingAllure) {
-            missing.add('build/allure-results/*-result.json (3 файла)')
-        }
+    if (env.RESULTS_OUTCOME == 'success' &&
+        sh(returnStatus: true, script: 'set -- build/allure-results/*-result.json; test "$#" -eq 3 && test -f "$1" && test -f "$2" && test -f "$3"') != 0) {
+        missing.add('build/allure-results/*-result.json (3 файла)')
+    }
+    if (missing) {
         error("Отсутствуют обязательные артефакты: ${missing.join(', ')}")
     }
     env.ARCHIVE_OUTCOME = 'success'

@@ -11,8 +11,9 @@ import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
 from pathlib import Path
+
+from junit_results import JUnitResults, primary_cause, read_junit_files
 
 try:
     from telegram_card import CardError, build_card
@@ -21,40 +22,26 @@ except ImportError:
     build_card = None
 
 
-def read_junit(directory: Path) -> tuple[dict[str, int] | None, str | None]:
-    """Read each JUnit testcase once, regardless of suite nesting."""
+def read_junit(directory: Path, *, ui_run: bool = False) -> tuple[JUnitResults | None, str | None]:
     if not directory.is_dir():
         return None, "Каталог JUnit XML отсутствует"
-    paths = sorted(directory.glob("*.xml"))
+    paths = sorted(directory.glob("TEST-*.xml" if ui_run else "*.xml"))
     if not paths:
         return None, "Файлы JUnit XML не найдены"
 
-    counts = {"tests": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0}
-    try:
-        for path in paths:
-            root = ET.parse(path).getroot()
-            if root.tag not in ("testsuite", "testsuites"):
-                return None, "Неизвестный формат JUnit XML"
-            for case in root.iter("testcase"):
-                counts["tests"] += 1
-                if case.find("failure") is not None:
-                    counts["failed"] += 1
-                elif case.find("error") is not None:
-                    counts["errors"] += 1
-                elif case.find("skipped") is not None:
-                    counts["skipped"] += 1
-                else:
-                    counts["passed"] += 1
-    except (OSError, ET.ParseError, ValueError):
-        return None, "Не удалось прочитать JUnit XML"
-    return counts, None
+    results = read_junit_files(paths)
+    if results.invalid_files:
+        return results, next(iter(results.invalid_files.values()))
+    if ui_run and results.cases and not results.complete_ui_suite:
+        return results, "JUnit XML не содержит полный набор сценариев"
+    return results, None
 
 
-def determine_status(env: dict[str, str], counts: dict[str, int] | None,
+def determine_status(env: dict[str, str], test_cause: str | None,
                      results_error: str | None) -> str:
     """Classify the CI result from job and step outcomes."""
     if env.get("CI_SYSTEM") == "Jenkins" and env.get("CI_BUILD_RESULT"):
-        return jenkins_status(env)
+        return jenkins_status(env, test_cause)
     if "cancelled" in (env.get("UI_JOB_RESULT"), env.get("DEPLOY_JOB_RESULT")):
         return "отменён"
     if env.get("COMPILE_OUTCOME") == "failure":
@@ -62,9 +49,13 @@ def determine_status(env: dict[str, str], counts: dict[str, int] | None,
     if env.get("TESTS_OUTCOME") == "skipped":
         return "инфраструктурная ошибка до запуска тестов"
     if env.get("TESTS_OUTCOME") == "failure":
-        if counts is not None and counts["failed"] > 0:
+        if test_cause == "webdriver":
+            return "инфраструктурная ошибка WebDriver"
+        if test_cause == "execution":
+            return "ошибка выполнения тестов"
+        if test_cause == "assertion":
             return "падение тестовой проверки"
-        if counts is None:
+        if results_error:
             return "ошибка выполнения тестов без результатов"
         return "ошибка выполнения тестов"
     if env.get("RESULTS_OUTCOME") == "failure":
@@ -84,22 +75,25 @@ def determine_status(env: dict[str, str], counts: dict[str, int] | None,
     return "инфраструктурная ошибка до запуска тестов"
 
 
-def jenkins_status(env: dict[str, str]) -> str:
+def jenkins_status(env: dict[str, str], test_cause: str | None) -> str:
     if env["CI_BUILD_RESULT"] == "ABORTED":
         return "отменён или остановлен по таймауту"
 
     reasons = []
     if env.get("COMPILE_OUTCOME") == "failure":
         reasons.append("ошибка компиляции")
-    if env.get("JENKINS_TEST_CAUSE") == "webdriver":
+    test_cause = primary_cause((env.get("JENKINS_TEST_CAUSE"), test_cause))
+    if test_cause == "webdriver":
         reasons.append("инфраструктурная ошибка WebDriver")
+    if test_cause == "execution":
+        reasons.append("ошибка выполнения тестов")
     if env.get("RESULTS_OUTCOME") == "failure" and not reasons:
         reasons.append("ошибка Quality Gate")
     if env.get("REPORT_OUTCOME") == "failure":
         reasons.append("ошибка генерации отчёта Allure")
     if env.get("JUNIT_OUTCOME") == "failure" or env.get("ARCHIVE_OUTCOME") == "failure":
         reasons.append("ошибка публикации результатов или артефактов")
-    if env.get("JENKINS_TEST_CAUSE") == "assertion":
+    if test_cause == "assertion":
         reasons.append("падение тестовой проверки")
     if reasons:
         return ", ".join(reasons)
@@ -229,15 +223,19 @@ def main(argv: list[str] | None = None) -> int:
         print("::warning::Telegram-уведомление пропущено: не заданы необходимые Secrets.")
         return 0
 
-    counts, results_error = read_junit(args.junit_dir)
     env = dict(os.environ)
     if env.get("JUNIT_DOWNLOAD_OUTCOME") == "failure":
         print("::warning::Не удалось скачать JUnit XML; статистика тестов не приводится.")
-        counts, results_error = None, "Не удалось скачать JUnit XML"
+        results, results_error = None, "Не удалось скачать JUnit XML"
+    else:
+        ui_run = env.get("TESTS_OUTCOME") in ("success", "failure", "cancelled")
+        results, results_error = read_junit(args.junit_dir, ui_run=ui_run)
+    counts = results.counts if results is not None and results_error is None else None
+    test_cause = results.cause if results is not None else None
     metadata = {
         "project": args.project, "ci": args.ci, "branch": args.branch,
         "sha": args.sha, "run_url": args.run_url,
-        "status": determine_status(env, counts, results_error),
+        "status": determine_status(env, test_cause, results_error),
         "build_result": env.get("CI_BUILD_RESULT", ""),
         "compile_status": env.get("COMPILE_OUTCOME", ""),
         "tests_not_run": str(env.get("TESTS_OUTCOME") == "skipped").lower(),

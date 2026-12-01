@@ -56,21 +56,24 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     raise CardError("Не найден доступный TrueType-шрифт с поддержкой кириллицы")
 
 
-def _status_style(status: str) -> tuple[str, str]:
+def _status_style(status: str, build_result: str = "") -> tuple[str, str]:
     normalized = status.lower()
-    if normalized in ("успешно", "success", "build successful"):
+    if build_result == "SUCCESS" or (not build_result and normalized in ("успешно", "success", "build successful")):
         return "BUILD SUCCESSFUL", COLORS["passed"]
-    if normalized in (
+    if build_result == "ABORTED" or normalized == "отменён":
+        return "BUILD CANCELLED", COLORS["broken"]
+    if build_result == "UNSTABLE":
+        return "BUILD FINISHED WITH ISSUES", NEUTRAL
+    if normalized == "ошибка компиляции":
+        return "COMPILATION ERROR", COLORS["broken"]
+    if build_result == "FAILURE" or normalized in (
         "падение тестовой проверки", "ошибка выполнения тестов",
+        "инфраструктурная ошибка webdriver",
         "ошибка выполнения тестов без результатов", "ошибка quality gate",
         "ошибка публикации", "ошибка генерации отчёта",
         "ошибка ci после выполнения тестов", "ошибка ci, этап выполнения не определён",
     ):
         return "BUILD FAILED", COLORS["failed"]
-    if normalized == "ошибка компиляции":
-        return "COMPILATION ERROR", COLORS["broken"]
-    if normalized == "отменён":
-        return "BUILD CANCELLED", COLORS["broken"]
     return "BUILD FINISHED WITH ISSUES", NEUTRAL
 
 
@@ -106,7 +109,7 @@ def _draw_donut(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int], count
 def build_card(metadata: dict[str, str], counts: dict[str, int] | None,
                results_error: str | None, pipeline: dict[str, str]) -> bytes:
     """Return a high-resolution PNG card, or raise CardError for text fallback."""
-    title, accent = _status_style(metadata.get("status", ""))
+    title, accent = _status_style(metadata.get("status", ""), metadata.get("build_result", ""))
     has_counts = counts is not None and results_error is None and counts.get("tests", 0) > 0
     zero_tests = counts is not None and results_error is None and counts.get("tests", 0) == 0
     compile_error = metadata.get("compile_status") == "failure"

@@ -5,8 +5,9 @@ import json
 import os
 import shutil
 import tempfile
-import xml.etree.ElementTree as ET
 from pathlib import Path
+
+from junit_results import UI_SCENARIOS, read_junit_files
 
 parser = argparse.ArgumentParser()
 mode = parser.add_mutually_exclusive_group()
@@ -17,12 +18,11 @@ jenkins = args.jenkins_exit is not None or args.jenkins_recover
 output_path = Path("build/ci/results" if jenkins else os.environ["GITHUB_OUTPUT"])
 temp_dir = "build/ci" if jenkins else os.environ["RUNNER_TEMP"]
 
-expected = {
-    "tests.SearchTests.successfulSearchTest": "Успешный поиск на GitHub",
-    "tests.SearchTests.repositorySearchTest": "Поиск и открытие конкретного репозитория",
-    "tests.SearchTests.emptySearchResultsTest": "Проверка пустой выдачи поиска",
-}
-junit = list(Path("build/test-results/test").glob("TEST-*.xml"))
+junit = sorted(Path("build/test-results/test").glob("TEST-*.xml"))
+junit_results = read_junit_files(junit)
+test_cause = junit_results.cause
+for path, problem in junit_results.invalid_files.items():
+    print(f"Непригодный JUnit XML {path.name}: {problem}")
 allure_dir = Path("build/allure-results")
 allure = list(allure_dir.glob("*-result.json"))
 results = []
@@ -47,6 +47,7 @@ for path in allure:
 
 with output_path.open("w" if jenkins else "a", encoding="utf-8") as output:
     if not jenkins:
+        # The workflow uses this existing flag to archive the original XML files.
         print(f"junit={str(bool(junit)).lower()}", file=output)
     if results:
         report_input = allure_dir
@@ -57,103 +58,64 @@ with output_path.open("w" if jenkins else "a", encoding="utf-8") as output:
         print(f"report_input={report_input}", file=output)
 
 if jenkins:
-    cases = []
-    valid_junit = []
-    for path in junit:
-        try:
-            root = ET.parse(path).getroot()
-            if root.tag not in ("testsuite", "testsuites"):
-                raise ValueError("неизвестный формат JUnit XML")
-        except (OSError, ET.ParseError, ValueError) as error:
-            print(f"Непригодный JUnit XML {path.name}: {error}")
-            continue
-        file_cases = list(root.iter("testcase"))
-        if file_cases:
-            valid_junit.append(path.as_posix())
-            cases.extend(file_cases)
-
-    if valid_junit:
-        Path("build/ci/junit-files").write_text(",".join(valid_junit), encoding="utf-8")
+    junit_manifest = Path("build/ci/junit-files")
+    if junit_results.publishable_files:
+        paths = ",".join(path.as_posix() for path in junit_results.publishable_files)
+        junit_manifest.write_text(paths, encoding="utf-8")
+    else:
+        junit_manifest.unlink(missing_ok=True)
+    cause_file = Path("build/ci/test-cause")
+    if test_cause and not args.jenkins_recover:
+        cause_file.write_text(test_cause, encoding="utf-8")
+    else:
+        cause_file.unlink(missing_ok=True)
     if args.jenkins_recover:
         raise SystemExit(0)
-    assertion_types = {
-        "com.codeborne.selenide.ex.ElementShould", "com.codeborne.selenide.ex.ElementShouldNot",
-        "org.opentest4j.AssertionFailedError", "java.lang.AssertionError",
-    }
-    webdriver_types = {
-        "org.openqa.selenium.SessionNotCreatedException", "org.openqa.selenium.NoSuchSessionException",
-        "org.openqa.selenium.remote.UnreachableBrowserException", "org.openqa.selenium.WebDriverException",
-    }
-    failures = {
-        case.get("name"): failure.get("type", "")
-        for case in cases for failure in case
-        if failure.tag in ("failure", "error")
-    }
-    failure_types = set(failures.values())
-    if failure_types & webdriver_types:
-        Path("build/ci/test-cause").write_text("webdriver", encoding="utf-8")
-        raise SystemExit("Обнаружена инфраструктурная ошибка WebDriver.")
-    if failure_types & assertion_types:
-        Path("build/ci/test-cause").write_text("assertion", encoding="utf-8")
-    if len(valid_junit) != len(junit):
-        raise SystemExit("Обнаружен непригодный или пустой JUnit XML.")
 
-    expected_junit = {("tests.SearchTests", name) for name in expected.values()}
-    identities = {(case.get("classname"), case.get("name")) for case in cases}
-    if len(cases) != len(expected) or identities != expected_junit or any(
-        case.find("skipped") is not None for case in cases
-    ):
-        raise SystemExit("JUnit XML отсутствует или не содержит полный набор выполненных сценариев.")
-    if failure_types - assertion_types:
-        raise SystemExit("Обнаружена ошибка выполнения теста.")
-    expected_statuses = {
-        full_name: "failed" if name in failures else "passed"
-        for full_name, name in expected.items()
-    }
-    if len(allure) != len(expected) or invalid or len({result["uuid"] for result in results}) != len(expected):
-        raise SystemExit("Неполный или некорректный набор результатов Allure.")
-    if {result["fullName"]: result["status"] for result in results} != expected_statuses:
-        raise SystemExit("Статусы или состав сценариев в JUnit и Allure не совпадают.")
-    failed = "failed" in expected_statuses.values()
-    if failed != (args.jenkins_exit != 0):
-        raise SystemExit("Код завершения Gradle не соответствует результатам тестов.")
-    if failed:
-        log = Path("build/ci/ui-tests-gradle.log").read_text(encoding="utf-8", errors="replace")
-        if (args.jenkins_exit != 1 or log.count("* What went wrong:") != 1
-                or "Execution failed for task ':test'." not in log
-                or "There were failing tests." not in log):
-            raise SystemExit("Gradle не подтвердил, что единственная причина сбоя — падение тестов.")
-    print(f"Проверено сценариев: {len(cases)}.")
-    raise SystemExit(10 if failed else 0)
+counts = junit_results.counts
+print(f"JUnit: tests={counts['tests']}, "
+      f"{{'failure': {counts['failed']}, 'error': {counts['errors']}, 'skipped': {counts['skipped']}}}")
+if test_cause == "webdriver":
+    raise SystemExit("Обнаружена инфраструктурная ошибка WebDriver.")
+if test_cause == "execution":
+    raise SystemExit("Обнаружена ошибка выполнения теста.")
 
 if not junit:
-    log = Path(os.environ["RUNNER_TEMP"], "ui-tests-gradle.log").read_text(errors="replace")
-    if "No tests were discovered" in log:
+    log = Path(temp_dir, "ui-tests-gradle.log")
+    if (not jenkins and log.is_file()
+            and "No tests were discovered" in log.read_text(encoding="utf-8", errors="replace")):
         raise SystemExit("Gradle не обнаружил тесты.")
     raise SystemExit("Отсутствуют результаты JUnit XML.")
+if junit_results.invalid_files or junit_results.empty_files:
+    raise SystemExit("Обнаружен непригодный или пустой JUnit XML.")
+if not junit_results.complete_ui_suite or any(case.skipped for case in junit_results.cases):
+    raise SystemExit("JUnit XML не содержит полный набор выполненных сценариев.")
 
-cases = [case for path in junit for case in ET.parse(path).iter("testcase")]
-if not cases:
-    raise SystemExit("В JUnit XML обнаружено 0 тестов.")
-counts = {kind: sum(case.find(kind) is not None for case in cases)
-          for kind in ("failure", "error", "skipped")}
-print(f"JUnit: tests={len(cases)}, {counts}")
-if counts["failure"] or counts["error"]:
-    raise SystemExit("UI-тесты завершились с падениями или ошибками.")
-if len(cases) != 3 or counts["skipped"]:
-    raise SystemExit("Ожидалось ровно три выполненных теста без пропусков.")
-expected_junit = {("tests.SearchTests", name) for name in expected.values()}
-if {(case.get("classname"), case.get("name")) for case in cases} != expected_junit:
-    raise SystemExit("JUnit XML не соответствует трём ожидаемым сценариям.")
-if os.environ["TEST_OUTCOME"] != "success":
-    raise SystemExit("Gradle завершился с ошибкой при успешных результатах JUnit.")
-if len(allure) != 3 or invalid:
-    raise SystemExit(f"Ожидалось три корректных Allure result JSON, найдено {len(allure)}, "
-                     f"непригодных: {len(invalid)}.")
-if len({result["uuid"] for result in results}) != 3:
+if len(allure) != len(UI_SCENARIOS) or invalid:
+    raise SystemExit("Неполный или некорректный набор результатов Allure.")
+if len({result["uuid"] for result in results}) != len(UI_SCENARIOS):
     raise SystemExit("Обнаружены дубликаты UUID результатов Allure.")
-if {result["fullName"] for result in results} != expected.keys():
-    raise SystemExit("Allure result JSON не соответствует трём ожидаемым сценариям.")
-if any(result["status"] != "passed" for result in results):
-    raise SystemExit("У каждого результата Allure ожидается статус passed.")
-print("Все три UI-теста прошли.")
+failed_names = {case.name for case in junit_results.cases if case.outcome == "assertion"}
+expected_statuses = {full_name: "failed" if name in failed_names else "passed"
+                     for full_name, name in UI_SCENARIOS.items()}
+if {result["fullName"]: result["status"] for result in results} != expected_statuses:
+    raise SystemExit("Статусы или состав сценариев в JUnit и Allure не совпадают.")
+
+if not jenkins:
+    if failed_names:
+        raise SystemExit("UI-тесты завершились с падениями тестовых проверок.")
+    if os.environ["TEST_OUTCOME"] != "success":
+        raise SystemExit("Gradle завершился с ошибкой при успешных результатах JUnit.")
+    print("Все три UI-теста прошли.")
+    raise SystemExit(0)
+
+if bool(failed_names) != (args.jenkins_exit != 0):
+    raise SystemExit("Код завершения Gradle не соответствует результатам тестов.")
+if failed_names:
+    log = Path("build/ci/ui-tests-gradle.log").read_text(encoding="utf-8", errors="replace")
+    if (args.jenkins_exit != 1 or log.count("* What went wrong:") != 1
+            or "Execution failed for task ':test'." not in log
+            or "There were failing tests." not in log):
+        raise SystemExit("Gradle не подтвердил, что единственная причина сбоя — падение тестов.")
+print(f"Проверено сценариев: {counts['tests']}.")
+raise SystemExit(10 if failed_names else 0)

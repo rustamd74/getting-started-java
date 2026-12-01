@@ -22,6 +22,9 @@ class JenkinsStatusTest(unittest.TestCase):
             ("FAILURE", {"ARCHIVE_OUTCOME": "failure"}, ("ошибка публикации",)),
             ("FAILURE", {"JENKINS_TEST_CAUSE": "webdriver", "RESULTS_OUTCOME": "failure"},
              ("инфраструктурная ошибка WebDriver",)),
+            ("FAILURE", {"JENKINS_TEST_CAUSE": "execution", "RESULTS_OUTCOME": "failure"},
+             ("ошибка выполнения тестов",)),
+            ("UNSTABLE", {"JENKINS_TEST_CAUSE": "assertion"}, ("падение тестовой проверки",)),
             ("ABORTED", {"ARCHIVE_OUTCOME": "failure"}, ("отменён или остановлен по таймауту",)),
         )
         for status, outcomes, reasons in cases:
@@ -53,7 +56,7 @@ class JUnitCliTests(unittest.TestCase):
 
     def test_cli_reads_multiple_xml_files(self):
         self.write("one.xml", '<testsuite tests="1"><testcase/></testsuite>')
-        self.write("two.xml", '<testsuite tests="1"><testcase><failure/></testcase></testsuite>')
+        self.write("two.xml", '<testsuite tests="1"><testcase><failure type="java.lang.AssertionError"/></testcase></testsuite>')
         env = {
             "TELEGRAM_BOT_TOKEN": "mock-token", "TELEGRAM_CHAT_ID": "mock-chat",
             "UI_JOB_RESULT": "failure", "DEPLOY_JOB_RESULT": "skipped",
@@ -80,18 +83,92 @@ class JUnitCliTests(unittest.TestCase):
 
     def test_cli_reports_zero_cases(self):
         self.write("zero.xml", '<testsuite tests="0"/>')
-        counts, error = notify.read_junit(self.root)
+        results, error = notify.read_junit(self.root)
         self.assertIsNone(error)
-        self.assertEqual(counts["tests"], 0)
+        self.assertEqual(results.counts["tests"], 0)
+
+    def test_empty_ui_results_show_zero_tests_and_ci_failure_in_both_formats(self):
+        self.write("TEST-SearchTests.xml", '<testsuite tests="0"/>')
+        for system, tests_outcome, reason in (
+            ("GitHub Actions", "success", "ошибка Quality Gate"),
+            ("GitHub Actions", "failure", "ошибка выполнения тестов"),
+            ("Jenkins", "success", "ошибка Quality Gate"),
+        ):
+            with self.subTest(system=system, tests_outcome=tests_outcome):
+                env = {"TELEGRAM_BOT_TOKEN": "mock-token", "TELEGRAM_CHAT_ID": "mock-chat",
+                       "CI_SYSTEM": system, "CI_BUILD_RESULT": "FAILURE" if system == "Jenkins" else "",
+                       "UI_JOB_RESULT": "failure", "TESTS_OUTCOME": tests_outcome,
+                       "RESULTS_OUTCOME": "failure", "DEPLOY_JOB_RESULT": "skipped"}
+                args = ["--junit-dir", str(self.root)]
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(notify, "send_message", return_value=(True, "sent")) as send_text,
+                    mock.patch.object(notify, "send_photo", return_value=(True, "sent")) as send_png,
+                    mock.patch.object(card, "_draw_donut") as donut,
+                    mock.patch.object(card.ImageDraw.ImageDraw, "text", autospec=True,
+                                      side_effect=card.ImageDraw.ImageDraw.text) as draw_text,
+                ):
+                    self.assertEqual(notify.main(args), 0)
+                    with mock.patch.object(notify, "build_card", None):
+                        self.assertEqual(notify.main(args), 0)
+
+                labels = [call.args[2] for call in draw_text.call_args_list]
+                self.assertIn("BUILD FAILED", labels)
+                self.assertIn("Выполнено 0 тестов", labels)
+                self.assertNotIn("BUILD SUCCESSFUL", labels)
+                donut.assert_not_called()
+                send_png.assert_called_once()
+                self.assertTrue(send_png.call_args.args[3].startswith(reason))
+                self.assertIn(f"Статус запуска: {reason}", send_text.call_args.args[2])
+                self.assertIn("Выполнено 0 тестов.", send_text.call_args.args[2])
 
     def test_counts_mixed_statuses_in_one_xml(self):
         self.write("mixed.xml", """<testsuite tests="4">
-          <testcase/><testcase><failure/></testcase>
+          <testcase/><testcase><failure type="java.lang.AssertionError"/></testcase>
           <testcase><error/></testcase><testcase><skipped/></testcase>
         </testsuite>""")
-        counts, error = notify.read_junit(self.root)
+        results, error = notify.read_junit(self.root)
         self.assertIsNone(error)
-        self.assertEqual(counts, {"tests": 4, "passed": 1, "failed": 1, "errors": 1, "skipped": 1})
+        self.assertEqual(results.counts, {"tests": 4, "passed": 1, "failed": 1, "errors": 1, "skipped": 1})
+
+    def test_partial_ui_run_does_not_show_partial_counts_as_statistics(self):
+        self.write("TEST-SearchTests.xml", """<testsuite>
+          <testcase classname="tests.SearchTests" name="Успешный поиск на GitHub"/>
+        </testsuite>""")
+        env = {"TELEGRAM_BOT_TOKEN": "mock-token", "TELEGRAM_CHAT_ID": "mock-chat",
+               "UI_JOB_RESULT": "failure", "TESTS_OUTCOME": "failure", "RESULTS_OUTCOME": "failure"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            notify, "send_message", return_value=(True, "sent")
+        ) as send, mock.patch.object(notify, "build_card", side_effect=card.CardError("font unavailable")) as render:
+            self.assertEqual(notify.main(["--junit-dir", str(self.root)]), 0)
+        message = send.call_args.args[2]
+        self.assertIn("JUnit XML не содержит полный набор сценариев", message)
+        self.assertNotIn("Тестов:", message)
+        self.assertIsNone(render.call_args.args[1])
+
+    def test_complete_ui_run_reports_mixed_webdriver_error_once(self):
+        self.write("TEST-SearchTests.xml", """<testsuite>
+          <testcase classname="tests.SearchTests" name="Успешный поиск на GitHub">
+            <failure type="org.openqa.selenium.SessionNotCreatedException"/>
+            <failure type="com.codeborne.selenide.ex.ElementShould"/>
+          </testcase>
+          <testcase classname="tests.SearchTests" name="Поиск и открытие конкретного репозитория"/>
+          <testcase classname="tests.SearchTests" name="Проверка пустой выдачи поиска"/>
+        </testsuite>""")
+        for system in ("GitHub Actions", "Jenkins"):
+            with self.subTest(system=system):
+                env = {"TELEGRAM_BOT_TOKEN": "mock-token", "TELEGRAM_CHAT_ID": "mock-chat",
+                       "CI_SYSTEM": system, "CI_BUILD_RESULT": "FAILURE", "UI_JOB_RESULT": "failure",
+                       "TESTS_OUTCOME": "failure", "RESULTS_OUTCOME": "failure"}
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                    notify, "send_message", return_value=(True, "sent")
+                ) as send, mock.patch.object(notify, "build_card", side_effect=card.CardError("font unavailable")):
+                    self.assertEqual(notify.main(["--junit-dir", str(self.root)]), 0)
+                message = send.call_args.args[2]
+                self.assertIn("инфраструктурная ошибка WebDriver", message)
+                self.assertIn("Тестов: 3", message)
+                self.assertIn("Падения: 0", message)
+                self.assertIn("Ошибки: 1", message)
 
 
 class JUnitParserTests(unittest.TestCase):
@@ -107,35 +184,54 @@ class JUnitParserTests(unittest.TestCase):
     def test_fifty_xml_documents_count_fifty_cases(self):
         for index in range(50):
             self.write(f"{index:02}.xml", '<testsuite tests="1"><testcase/></testsuite>')
-        counts, error = notify.read_junit(self.root)
+        results, error = notify.read_junit(self.root)
         self.assertIsNone(error)
-        self.assertEqual(counts["tests"], 50)
+        self.assertEqual(results.counts["tests"], 50)
 
     def test_root_testsuite_counts_own_and_nested_cases(self):
         self.write("nested.xml", '<testsuite tests="2"><testcase/><testsuite tests="1"><testcase/></testsuite></testsuite>')
-        counts, error = notify.read_junit(self.root)
+        results, error = notify.read_junit(self.root)
         self.assertIsNone(error)
-        self.assertEqual(counts["tests"], 2)
+        self.assertEqual(results.counts["tests"], 2)
 
     def test_nested_suites_under_testsuites(self):
         self.write("nested.xml", '<testsuites tests="9"><testsuite tests="4"><testsuite tests="1"><testcase/></testsuite><testcase/></testsuite></testsuites>')
-        counts, error = notify.read_junit(self.root)
+        results, error = notify.read_junit(self.root)
         self.assertIsNone(error)
-        self.assertEqual(counts["tests"], 2)
+        self.assertEqual(results.counts["tests"], 2)
 
     def test_missing_corrupt_and_empty_results_are_distinct(self):
-        counts, error = notify.read_junit(self.root / "missing")
-        self.assertIsNone(counts)
+        results, error = notify.read_junit(self.root / "missing")
+        self.assertIsNone(results)
         self.assertEqual(error, "Каталог JUnit XML отсутствует")
+        results, error = notify.read_junit(self.root)
+        self.assertIsNone(results)
+        self.assertEqual(error, "Файлы JUnit XML не найдены")
         self.write("bad.xml", "<testsuite>")
-        counts, error = notify.read_junit(self.root)
-        self.assertIsNone(counts)
+        results, error = notify.read_junit(self.root)
+        self.assertEqual(results.counts["tests"], 0)
         self.assertEqual(error, "Не удалось прочитать JUnit XML")
         (self.root / "bad.xml").unlink()
+        self.write("wrong.xml", "<other><testcase/></other>")
+        results, error = notify.read_junit(self.root)
+        self.assertEqual(results.counts["tests"], 0)
+        self.assertEqual(error, "Неизвестный формат JUnit XML")
+        (self.root / "wrong.xml").unlink()
         self.write("zero.xml", "<testsuite tests='0'/>")
-        counts, error = notify.read_junit(self.root)
+        results, error = notify.read_junit(self.root)
         self.assertIsNone(error)
-        self.assertEqual(counts["tests"], 0)
+        self.assertEqual(results.counts["tests"], 0)
+
+    def test_unknown_failure_has_priority_over_assertion_in_both_orders(self):
+        assertion = '<failure type="com.codeborne.selenide.ex.ElementShould"/>'
+        for unknown in ('<failure type="example.CustomAssertionError"/>', '<error/>'):
+            for entries in (assertion + unknown, unknown + assertion):
+                with self.subTest(entries=entries):
+                    self.write("mixed.xml", f"<testsuite><testcase>{entries}</testcase></testsuite>")
+                    results, error = notify.read_junit(self.root)
+                    self.assertIsNone(error)
+                    self.assertEqual(results.cause, "execution")
+                    self.assertEqual(results.counts, {"tests": 1, "passed": 0, "failed": 0, "errors": 1, "skipped": 0})
 
 
 class StatusTests(unittest.TestCase):
@@ -168,9 +264,12 @@ class StatusTests(unittest.TestCase):
                 self.assertEqual(self.status(**overrides), expected)
 
     def test_failed_testcase_is_assertion_failure_only_when_junit_confirms(self):
-        counts = {"tests": 1, "passed": 0, "failed": 1, "errors": 0, "skipped": 0}
         env = {"UI_JOB_RESULT": "failure", "TESTS_OUTCOME": "failure"}
-        self.assertEqual(notify.determine_status(env, counts, None), "падение тестовой проверки")
+        for cause, status in (("assertion", "падение тестовой проверки"),
+                              ("webdriver", "инфраструктурная ошибка WebDriver"),
+                              ("execution", "ошибка выполнения тестов")):
+            with self.subTest(cause=cause):
+                self.assertEqual(notify.determine_status(env, cause, None), status)
 
 
 class TelegramTests(unittest.TestCase):
@@ -345,6 +444,7 @@ class TelegramCardTests(unittest.TestCase):
 
     def test_failure_and_compilation_cards_have_expected_header_colors(self):
         for status, expected in (("падение тестовой проверки", "#A92735"),
+                                 ("инфраструктурная ошибка WebDriver", "#A92735"),
                                  ("ошибка компиляции", "#A85608")):
             with self.subTest(status=status):
                 data = card.build_card(self.metadata(status), None if status == "ошибка компиляции" else
@@ -353,6 +453,34 @@ class TelegramCardTests(unittest.TestCase):
                                               "report": "skipped", "deploy": "skipped"})
                 image = Image.open(io.BytesIO(data))
                 self.assertEqual(image.getpixel((0, 0)), tuple(int(expected[i:i + 2], 16) for i in (1, 3, 5)))
+
+    def test_jenkins_combined_reasons_use_final_failure_style(self):
+        for outcome, reason in (
+            ("REPORT_OUTCOME", "ошибка генерации отчёта Allure"),
+            ("ARCHIVE_OUTCOME", "ошибка публикации результатов или артефактов"),
+        ):
+            with self.subTest(outcome=outcome):
+                env = {"CI_BUILD_RESULT": "FAILURE", "JENKINS_TEST_CAUSE": "webdriver", outcome: "failure"}
+                status = notify.jenkins_status(env, None)
+                self.assertEqual(status, f"инфраструктурная ошибка WebDriver, {reason}")
+                with mock.patch.object(card.ImageDraw.ImageDraw, "text", autospec=True,
+                                       side_effect=card.ImageDraw.ImageDraw.text) as draw_text:
+                    data = card.build_card(self.metadata(status, ci="Jenkins", build_result="FAILURE"), None, None, {})
+                labels = [call.args[2] for call in draw_text.call_args_list]
+                self.assertIn("BUILD FAILED", labels)
+                self.assertIn(status, labels)
+                with Image.open(io.BytesIO(data)) as image:
+                    self.assertEqual(image.getpixel((0, 0)), (169, 39, 53))
+
+    def test_jenkins_other_final_statuses_keep_existing_styles(self):
+        for result, status, title, accent in (
+            ("SUCCESS", "успешно", "BUILD SUCCESSFUL", card.COLORS["passed"]),
+            ("UNSTABLE", "падение тестовой проверки", "BUILD FINISHED WITH ISSUES", card.NEUTRAL),
+            ("ABORTED", "отменён или остановлен по таймауту", "BUILD CANCELLED", card.COLORS["broken"]),
+            ("FAILURE", "ошибка компиляции", "COMPILATION ERROR", card.COLORS["broken"]),
+        ):
+            with self.subTest(result=result, status=status):
+                self.assertEqual(card._status_style(status, result), (title, accent))
 
     def test_pipeline_colors_follow_outcomes(self):
         self.assertEqual(card._pipeline_color("success"), card.COLORS["passed"])

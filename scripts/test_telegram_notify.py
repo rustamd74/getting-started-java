@@ -245,6 +245,7 @@ class StatusTests(unittest.TestCase):
             ({}, "успешно"),
             ({"COMPILE_OUTCOME": "failure"}, "ошибка компиляции"),
             ({"UI_JOB_RESULT": "failure", "COMPILE_OUTCOME": "skipped", "TESTS_OUTCOME": "skipped"}, "инфраструктурная ошибка до запуска тестов"),
+            ({"UI_JOB_RESULT": "failure", "PYTHON_TESTS_OUTCOME": "failure", "TESTS_OUTCOME": "skipped"}, "ошибка модульных тестов Python"),
             ({"UI_JOB_RESULT": "failure", "TESTS_OUTCOME": "failure"}, "ошибка выполнения тестов без результатов"),
             ({"UI_JOB_RESULT": "failure", "COMPILE_OUTCOME": "success", "TESTS_OUTCOME": "success", "REPORT_OUTCOME": "success"}, "ошибка CI после выполнения тестов"),
             ({"UI_JOB_RESULT": "failure", "COMPILE_OUTCOME": "success", "TESTS_OUTCOME": "success", "RESULTS_OUTCOME": "failure"}, "ошибка Quality Gate"),
@@ -312,15 +313,15 @@ class TelegramTests(unittest.TestCase):
         response.read.return_value = b'{"ok":true}'
         response.__enter__.return_value = response
         urlopen.return_value = response
-        keyboard = notify._keyboard({"pages_published": "true", "pages_url": "https://allure.example/run/2",
+        keyboard = notify._keyboard({"allure_report_url": "https://github.com/example/repo/actions/runs/2/artifacts/31",
                                      "run_url": "https://ci.example/run/2"})
         ok, _ = notify.send_photo("mock-token", "mock-chat", b"png", "caption", keyboard)
         self.assertTrue(ok)
         request = urlopen.call_args.args[0]
         body = request.data.decode("utf-8")
-        self.assertIn('"text": "Allure Report"', body)
+        self.assertIn('"text": "Скачать Allure"', body)
         self.assertIn('"text": "CI Run"', body)
-        self.assertIn("https://allure.example/run/2", body)
+        self.assertIn("https://github.com/example/repo/actions/runs/2/artifacts/31", body)
         self.assertEqual(urlopen.call_args.kwargs["timeout"], 10)
 
     @mock.patch("telegram_notify.urllib.request.urlopen", side_effect=urllib.error.HTTPError(
@@ -348,13 +349,31 @@ class TelegramTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertNotIn("secret-token", diagnostic)
 
-    def test_keyboard_omits_unpublished_allure_url(self):
-        keyboard = notify._keyboard({"pages_published": "false", "pages_url": "https://old.example/report",
-                                    "run_url": "https://ci.example/run/3"})
-        buttons = keyboard["inline_keyboard"][0]
-        self.assertEqual(len(buttons), 1)
-        self.assertEqual(buttons[0]["text"], "CI Run")
-        self.assertNotIn("https://old.example/report", str(keyboard))
+    def test_report_links_follow_producer_artifact_even_when_pages_skipped(self):
+        run_url = "https://github.com/example/repo/actions/runs/3"
+        for artifact_url in (f"{run_url}/artifacts/31", f"{run_url}/artifacts/32", ""):
+            with self.subTest(artifact_url=artifact_url):
+                env = {"TELEGRAM_BOT_TOKEN": "mock-token", "TELEGRAM_CHAT_ID": "mock-chat",
+                       "UI_JOB_RESULT": "success", "DEPLOY_JOB_RESULT": "skipped",
+                       "CI_RUN_URL": run_url, "CI_ALLURE_REPORT_URL": artifact_url,
+                       "CI_PAGES_URL": "https://old.example/report"}
+                with (mock.patch.dict(os.environ, env, clear=True),
+                      mock.patch.object(notify, "build_card", return_value=b"png"),
+                      mock.patch.object(notify, "send_photo", return_value=(True, "sent")) as photo,
+                      mock.patch.object(notify, "send_message", return_value=(True, "sent")) as send_text):
+                    self.assertEqual(notify.main([]), 0)
+                    with mock.patch.object(notify, "build_card", None):
+                        self.assertEqual(notify.main([]), 0)
+                buttons = photo.call_args.args[4]["inline_keyboard"][0]
+                self.assertEqual([button["url"] for button in buttons],
+                                 [artifact_url, run_url] if artifact_url else [run_url])
+                message = send_text.call_args.args[2]
+                self.assertIn(f"Запуск CI: {run_url}", message)
+                self.assertNotIn("https://old.example/report", message)
+                if artifact_url:
+                    self.assertIn(f"Скачать отчёт Allure: {artifact_url}", message)
+                else:
+                    self.assertNotIn("Скачать отчёт Allure", message)
 
     @mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "mock-token", "TELEGRAM_CHAT_ID": "mock-chat",
                                   "UI_JOB_RESULT": "failure", "TESTS_OUTCOME": "failure"}, clear=True)
@@ -430,7 +449,7 @@ class TelegramCardTests(unittest.TestCase):
     def metadata(self, status="успешно", **values):
         result = {"status": status, "project": "getting-started-java", "ci": "GitHub Actions",
                   "branch": "master", "sha": "123456789abcdef", "started_at": "2026-11-30T10:00:00Z",
-                  "run_url": "https://ci.example/run/1", "pages_published": "false", "pages_url": ""}
+                  "run_url": "https://ci.example/run/1"}
         result.update(values)
         return result
 
@@ -444,6 +463,7 @@ class TelegramCardTests(unittest.TestCase):
 
     def test_failure_and_compilation_cards_have_expected_header_colors(self):
         for status, expected in (("падение тестовой проверки", "#A92735"),
+                                 ("ошибка модульных тестов Python", "#A92735"),
                                  ("инфраструктурная ошибка WebDriver", "#A92735"),
                                  ("ошибка компиляции", "#A85608")):
             with self.subTest(status=status):

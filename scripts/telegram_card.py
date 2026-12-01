@@ -68,6 +68,7 @@ def _status_style(status: str, build_result: str = "") -> tuple[str, str]:
         return "COMPILATION ERROR", COLORS["broken"]
     if build_result == "FAILURE" or normalized in (
         "падение тестовой проверки", "ошибка выполнения тестов",
+        "ошибка модульных тестов python",
         "инфраструктурная ошибка webdriver",
         "ошибка выполнения тестов без результатов", "ошибка quality gate",
         "ошибка публикации", "ошибка генерации отчёта",

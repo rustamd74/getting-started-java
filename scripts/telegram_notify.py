@@ -46,6 +46,8 @@ def determine_status(env: dict[str, str], test_cause: str | None,
         return "отменён"
     if env.get("COMPILE_OUTCOME") == "failure":
         return "ошибка компиляции"
+    if env.get("PYTHON_TESTS_OUTCOME") == "failure":
+        return "ошибка модульных тестов Python"
     if env.get("TESTS_OUTCOME") == "skipped":
         return "инфраструктурная ошибка до запуска тестов"
     if env.get("TESTS_OUTCOME") == "failure":
@@ -133,8 +135,8 @@ def build_message(metadata: dict[str, str], counts: dict[str, int] | None,
                 f"Пропущено: {counts['skipped']}",
             ])
     lines.append(f"Запуск CI: {metadata['run_url']}")
-    if metadata.get("pages_published") == "true" and metadata.get("pages_url"):
-        lines.append(f"Отчёт Allure: {metadata['pages_url']}")
+    if metadata.get("allure_report_url"):
+        lines.append(f"Скачать отчёт Allure: {metadata['allure_report_url']}")
     return "\n".join(lines)
 
 
@@ -199,8 +201,8 @@ def send_photo(token: str, chat_id: str, photo: bytes, caption: str,
 
 def _keyboard(metadata: dict[str, str]) -> dict[str, list[list[dict[str, str]]]]:
     buttons = []
-    if metadata.get("pages_published") == "true" and metadata.get("pages_url"):
-        buttons.append({"text": "Allure Report", "url": metadata["pages_url"]})
+    if metadata.get("allure_report_url"):
+        buttons.append({"text": "Скачать Allure", "url": metadata["allure_report_url"]})
     buttons.append({"text": "CI Run", "url": metadata["run_url"]})
     return {"inline_keyboard": [buttons]}
 
@@ -213,8 +215,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--branch", default=os.getenv("CI_BRANCH", "unknown"))
     parser.add_argument("--sha", default=os.getenv("CI_SHA", "unknown"))
     parser.add_argument("--run-url", default=os.getenv("CI_RUN_URL", "unknown"))
-    parser.add_argument("--pages-published", default=os.getenv("CI_PAGES_PUBLISHED", "false"))
-    parser.add_argument("--pages-url", default=os.getenv("CI_PAGES_URL", ""))
+    parser.add_argument("--allure-report-url", default=os.getenv("CI_ALLURE_REPORT_URL", ""))
     args = parser.parse_args(argv)
 
     token = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -242,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
         "statistics_warning": str(env.get("JUNIT_DOWNLOAD_OUTCOME") == "failure").lower(),
         "started_at": os.getenv("CI_STARTED_AT", ""),
         "test_duration": os.getenv("CI_TEST_DURATION", ""),
-        "pages_published": args.pages_published, "pages_url": args.pages_url,
+        "allure_report_url": args.allure_report_url,
     }
     message = build_message(metadata, counts, results_error)
     if build_card is None:
